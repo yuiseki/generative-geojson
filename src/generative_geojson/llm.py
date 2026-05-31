@@ -11,6 +11,7 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 
 from generative_geojson.catalog import build_system_prompt
+from generative_geojson.sql_guard import SqlGuardError, validate_sql  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +27,8 @@ class LlmTranslationError(RuntimeError):
     pass
 
 
-class SqlValidationError(ValueError):
-    pass
+# Re-export for server.py compatibility
+SqlValidationError = SqlGuardError
 
 
 class SqlTranslation(BaseModel):
@@ -43,19 +44,6 @@ class SqlTranslation(BaseModel):
         ...,
         description="One-line description of what this query computes (for logging).",
     )
-
-
-def validate_sql(sql: str) -> str:
-    """Raise SqlValidationError if sql is not a SELECT/WITH statement."""
-    stripped = sql.strip()
-    if not stripped:
-        raise SqlValidationError("SQL is empty")
-    upper = stripped.upper()
-    if not (upper.startswith("SELECT") or upper.startswith("WITH")):
-        raise SqlValidationError(
-            f"SQL must start with SELECT or WITH, got: {stripped[:40]!r}"
-        )
-    return stripped
 
 
 _pool: tuple[OpenAI, ...] | None = None
