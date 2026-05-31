@@ -25,6 +25,7 @@ from generative_geojson.llm import (
     translate_to_sql,
 )
 from generative_geojson.query import execute_query, get_connection
+from generative_geojson.result_cache import get_default_cache
 
 logger = logging.getLogger("generative-geojson")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -81,9 +82,18 @@ async def analyze(
 ) -> dict:
     """Translate `q` to DuckDB SQL and return a GeoJSON FeatureCollection.
 
-    The LLM generates a full SELECT (with JOIN and computed columns),
-    unlike the WHERE-clause-only approach in generative-vector-tile.
+    Results are cached for up to 10 seconds per query string so repeated
+    identical requests skip the LLM call entirely. Empty results are never
+    cached — the next request will retry the full pipeline.
     """
+    cache = get_default_cache()
+
+    # Cache hit: skip LLM + DuckDB entirely
+    cached = cache.get(q)
+    if cached is not None:
+        logger.info("cache HIT q=%r → %d features", q, len(cached["features"]))
+        return cached
+
     # Translate
     try:
         sql = await asyncio.to_thread(translate_to_sql, q)
@@ -96,18 +106,23 @@ async def analyze(
     try:
         fc = await asyncio.to_thread(execute_query, sql, limit)
     except ValueError as e:
-        # Missing geometry column in LLM-generated SQL
         raise HTTPException(status_code=422, detail=str(e)) from e
     except Exception as e:
         logger.warning("DuckDB error for q=%r sql=%r: %s", q, sql[:120], e)
         raise HTTPException(status_code=502, detail=f"query failed: {e}") from e
 
-    logger.info(
-        "analyze q=%r → %d features (sql=%s...)",
-        q, len(fc["features"]), sql[:60],
-    )
-    # Attach the generated SQL for debugging
     fc["_sql"] = sql
+    n = len(fc["features"])
+    logger.info("analyze q=%r → %d features (sql=%s...)", q, n, sql[:60])
+
+    if n == 0:
+        # Return 404 so the viewer can show a clear error instead of a blank map
+        raise HTTPException(
+            status_code=404,
+            detail="クエリの結果が空でした。質問を言い換えてみてください。",
+        )
+
+    cache.put(q, fc)
     return fc
 
 
