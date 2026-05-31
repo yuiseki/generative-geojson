@@ -168,7 +168,7 @@
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
     <script>
       const params  = new URLSearchParams(window.location.search);
-      const SERVER  = (params.get("server") || "http://generative-geojson.yuiseki.com").replace(/\/+$/, "");
+      const SERVER  = (params.get("server") || "https://generative-geojson.yuiseki.com").replace(/\/+$/, "");
       const INIT_Q  = params.get("q") || "";
 
       const EXAMPLES = [
