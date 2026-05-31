@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>generative-geojson viewer</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" rel="stylesheet" />
+    <style>
+      :root { color-scheme: light; }
+      body { margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+
+      #map { position: absolute; top: 0; bottom: 0; width: 100%; }
+
+      .panel {
+        position: absolute;
+        z-index: 1;
+        background: rgba(255,255,255,0.94);
+        padding: 10px 14px;
+        border-radius: 6px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+        font-size: 13px;
+      }
+
+      /* ── controls (top-left) ─────────────────────────── */
+      #controls { top: 10px; left: 10px; width: 320px; }
+      #controls h1 { margin: 0 0 8px; font-size: 15px; }
+
+      #q-row { display: flex; gap: 6px; }
+      #q {
+        flex: 1;
+        padding: 5px 8px;
+        font-size: 13px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        outline: none;
+      }
+      #q:focus { border-color: #2563eb; }
+
+      #submit {
+        padding: 5px 12px;
+        font-size: 13px;
+        cursor: pointer;
+        border: 1px solid #2563eb;
+        background: #2563eb;
+        color: #fff;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      #submit:disabled { background: #93c5fd; border-color: #93c5fd; cursor: default; }
+
+      .examples { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+      .chip {
+        font-size: 11px;
+        color: #2563eb;
+        background: #eff6ff;
+        border: 1px solid #bfdbfe;
+        border-radius: 12px;
+        padding: 2px 8px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .chip:hover { background: #dbeafe; }
+
+      /* ── result info (below controls) ───────────────── */
+      #result-info {
+        top: auto;
+        left: 10px;
+        bottom: 28px;
+        max-width: 340px;
+        font-size: 12px;
+        display: none;
+      }
+      #result-info.visible { display: block; }
+      #result-info dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 8px; }
+      #result-info dt { color: #666; }
+      #result-info dd { margin: 0; word-break: break-all; }
+      #sql-toggle {
+        margin-top: 6px;
+        color: #2563eb;
+        cursor: pointer;
+        font-size: 11px;
+        user-select: none;
+      }
+      #sql-block {
+        display: none;
+        margin-top: 4px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 4px;
+        padding: 6px 8px;
+        font-family: monospace;
+        font-size: 10px;
+        white-space: pre-wrap;
+        word-break: break-all;
+        max-height: 160px;
+        overflow-y: auto;
+        color: #1e293b;
+      }
+
+      /* ── spinner ─────────────────────────────────────── */
+      #spinner {
+        position: absolute;
+        top: 12px; left: 50%;
+        transform: translateX(-50%);
+        z-index: 2;
+        background: rgba(255,255,255,0.95);
+        padding: 6px 16px;
+        border-radius: 18px;
+        box-shadow: 0 2px 12px rgba(0,0,0,0.2);
+        font-size: 13px;
+        display: none;
+        align-items: center;
+        gap: 10px;
+        pointer-events: none;
+      }
+      #spinner.visible { display: flex; }
+      #spinner-ring {
+        width: 14px; height: 14px;
+        border: 2px solid #e5e7eb;
+        border-top-color: #2563eb;
+        border-radius: 50%;
+        animation: spin 0.7s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+
+      /* ── error toast ─────────────────────────────────── */
+      #error-toast {
+        position: absolute;
+        bottom: 28px; right: 10px;
+        background: #fee2e2;
+        border: 1px solid #fca5a5;
+        color: #991b1b;
+        padding: 8px 12px;
+        border-radius: 6px;
+        font-size: 12px;
+        max-width: 300px;
+        display: none;
+        z-index: 3;
+      }
+      #error-toast.visible { display: block; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+
+    <div id="spinner">
+      <div id="spinner-ring"></div>
+      <span id="spinner-text">LLM → SQL → DuckDB…</span>
+    </div>
+
+    <div id="controls" class="panel">
+      <h1>generative-geojson</h1>
+      <div id="q-row">
+        <input id="q" type="text" placeholder="例: 人口密度が一番高い国は？" autocomplete="off" />
+        <button id="submit">送信</button>
+      </div>
+      <div class="examples" id="examples"></div>
+    </div>
+
+    <div id="result-info" class="panel">
+      <dl id="result-dl"></dl>
+      <div id="sql-toggle">▶ 生成された SQL を表示</div>
+      <pre id="sql-block"></pre>
+    </div>
+
+    <div id="error-toast"></div>
+
+    <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+    <script>
+      const params  = new URLSearchParams(window.location.search);
+      const SERVER  = (params.get("server") || "http://generative-geojson.yuiseki.com").replace(/\/+$/, "");
+      const INIT_Q  = params.get("q") || "";
+
+      const EXAMPLES = [
+        "人口密度が一番高い国は？",
+        "平均寿命が長い上位10ヶ国",
+        "ここ5年で人口が一番増えた国",
+        "GDPが最も大きい国トップ5",
+        "CO2排出量が一人当たり最も多い国トップ10",
+        "失業率が高い国（アフリカ）",
+        "森林面積の比率が高い国トップ10",
+        "インターネット利用率が低い国",
+      ];
+
+      const SOURCE_ID  = "gjson";
+      const FILL_ID    = "gjson-fill";
+      const LINE_ID    = "gjson-line";
+      const CIRCLE_ID  = "gjson-circle";
+      const LABEL_ID   = "gjson-label";
+
+      // ── Map ──────────────────────────────────────────────
+      const map = new maplibregl.Map({
+        container: "map",
+        style: "./style.json",
+        center: [10, 20],
+        zoom: 2,
+        hash: true,
+      });
+      map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
+      map.addControl(new maplibregl.ScaleControl(), "bottom-left");
+
+      // ── UI helpers ────────────────────────────────────────
+      function showSpinner(msg) {
+        const el = document.getElementById("spinner");
+        document.getElementById("spinner-text").textContent = msg || "LLM → SQL → DuckDB…";
+        el.classList.add("visible");
+      }
+      function hideSpinner() {
+        document.getElementById("spinner").classList.remove("visible");
+      }
+      function showError(msg) {
+        const el = document.getElementById("error-toast");
+        el.textContent = msg;
+        el.classList.add("visible");
+        setTimeout(() => el.classList.remove("visible"), 6000);
+      }
+      function setLoading(on) {
+        document.getElementById("submit").disabled = on;
+        document.getElementById("q").disabled = on;
+        if (on) showSpinner(); else hideSpinner();
+      }
+
+      // ── Examples ─────────────────────────────────────────
+      const exRoot = document.getElementById("examples");
+      for (const ex of EXAMPLES) {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.textContent = ex;
+        chip.addEventListener("click", () => {
+          document.getElementById("q").value = ex;
+          runQuery(ex);
+        });
+        exRoot.appendChild(chip);
+      }
+
+      // ── Result info panel ─────────────────────────────────
+      function showResultInfo(featureCount, elapsed, sql) {
+        const dl = document.getElementById("result-dl");
+        dl.innerHTML = `
+          <dt>フィーチャ数</dt><dd>${featureCount} 件</dd>
+          <dt>所要時間</dt><dd>${elapsed} ms</dd>
+        `;
+        document.getElementById("sql-block").textContent = sql || "";
+        document.getElementById("result-info").classList.add("visible");
+      }
+
+      const sqlToggle = document.getElementById("sql-toggle");
+      const sqlBlock  = document.getElementById("sql-block");
+      sqlToggle.addEventListener("click", () => {
+        const open = sqlBlock.style.display === "block";
+        sqlBlock.style.display = open ? "none" : "block";
+        sqlToggle.textContent  = open ? "▶ 生成された SQL を表示" : "▼ 生成された SQL を隠す";
+      });
+
+      // ── GeoJSON layer management ──────────────────────────
+      function removeLayers() {
+        for (const id of [LABEL_ID, FILL_ID, LINE_ID, CIRCLE_ID]) {
+          if (map.getLayer(id)) map.removeLayer(id);
+        }
+        if (map.getSource(SOURCE_ID)) map.removeSource(SOURCE_ID);
+      }
+
+      function detectGeomType(fc) {
+        for (const f of fc.features) {
+          const t = f.geometry?.type;
+          if (t === "Polygon" || t === "MultiPolygon") return "polygon";
+          if (t === "LineString" || t === "MultiLineString") return "line";
+        }
+        return "point";
+      }
+
+      function applyGeoJSON(fc) {
+        removeLayers();
+        map.addSource(SOURCE_ID, { type: "geojson", data: fc });
+
+        const geomType = detectGeomType(fc);
+
+        if (geomType === "polygon") {
+          map.addLayer({
+            id: FILL_ID,
+            type: "fill",
+            source: SOURCE_ID,
+            paint: {
+              "fill-color": "#2563eb",
+              "fill-opacity": 0.35,
+            },
+          });
+          map.addLayer({
+            id: LINE_ID,
+            type: "line",
+            source: SOURCE_ID,
+            paint: {
+              "line-color": "#1d4ed8",
+              "line-width": 1.2,
+              "line-opacity": 0.8,
+            },
+          });
+        } else if (geomType === "line") {
+          map.addLayer({
+            id: LINE_ID,
+            type: "line",
+            source: SOURCE_ID,
+            paint: {
+              "line-color": "#f59e0b",
+              "line-width": 2,
+            },
+          });
+        } else {
+          map.addLayer({
+            id: CIRCLE_ID,
+            type: "circle",
+            source: SOURCE_ID,
+            paint: {
+              "circle-radius": 6,
+              "circle-color": "#2563eb",
+              "circle-stroke-color": "#fff",
+              "circle-stroke-width": 1.5,
+            },
+          });
+        }
+
+        // Country name label (name_ja if available)
+        map.addLayer({
+          id: LABEL_ID,
+          type: "symbol",
+          source: SOURCE_ID,
+          layout: {
+            "text-field": ["coalesce", ["get", "name_ja"], ["get", "name"], ""],
+            "text-size": 11,
+            "text-anchor": "center",
+            "text-max-width": 8,
+          },
+          paint: {
+            "text-color": "#1e293b",
+            "text-halo-color": "#fff",
+            "text-halo-width": 1.5,
+          },
+        });
+
+        // Fit map to features
+        if (fc.features.length > 0) {
+          const bounds = new maplibregl.LngLatBounds();
+          for (const f of fc.features) {
+            collectCoords(f.geometry, bounds);
+          }
+          if (!bounds.isEmpty()) {
+            map.fitBounds(bounds, { padding: 60, maxZoom: 8, duration: 800 });
+          }
+        }
+      }
+
+      function collectCoords(geom, bounds) {
+        if (!geom) return;
+        if (geom.type === "Point") {
+          bounds.extend(geom.coordinates);
+        } else if (geom.type === "MultiPoint" || geom.type === "LineString") {
+          for (const c of geom.coordinates) bounds.extend(c);
+        } else if (geom.type === "MultiLineString" || geom.type === "Polygon") {
+          for (const ring of geom.coordinates)
+            for (const c of ring) bounds.extend(c);
+        } else if (geom.type === "MultiPolygon") {
+          for (const poly of geom.coordinates)
+            for (const ring of poly)
+              for (const c of ring) bounds.extend(c);
+        }
+      }
+
+      // ── Popup on click ───────────────────────────────────
+      const popup = new maplibregl.Popup({ closeButton: true, maxWidth: "300px" });
+      function wirePopup(layerId) {
+        map.on("click", layerId, (e) => {
+          const f = e.features?.[0];
+          if (!f) return;
+          const rows = Object.entries(f.properties ?? {})
+            .map(([k, v]) => `<dt><b>${k}</b></dt><dd>${v}</dd>`)
+            .join("");
+          popup
+            .setLngLat(e.lngLat)
+            .setHTML(`<dl style="margin:4px 0;font-size:12px;display:grid;grid-template-columns:max-content 1fr;gap:2px 8px">${rows}</dl>`)
+            .addTo(map);
+        });
+        map.on("mouseenter", layerId, () => (map.getCanvas().style.cursor = "pointer"));
+        map.on("mouseleave", layerId, () => (map.getCanvas().style.cursor = ""));
+      }
+
+      map.once("load", () => {
+        wirePopup(FILL_ID);
+        wirePopup(CIRCLE_ID);
+        wirePopup(LINE_ID);
+      });
+
+      // ── Query ────────────────────────────────────────────
+      async function runQuery(q) {
+        if (!q.trim()) return;
+        setLoading(true);
+        document.getElementById("error-toast").classList.remove("visible");
+
+        const t0 = Date.now();
+        try {
+          const url = `${SERVER}/analyze?q=${encodeURIComponent(q.trim())}&limit=30`;
+          const res = await fetch(url);
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({ detail: res.statusText }));
+            throw new Error(err.detail || res.statusText);
+          }
+          const fc = await res.json();
+          const elapsed = Date.now() - t0;
+
+          applyGeoJSON(fc);
+          showResultInfo(fc.features.length, elapsed, fc._sql || "");
+
+          // Sync URL bar
+          const u = new URL(window.location.href);
+          u.searchParams.set("q", q.trim());
+          window.history.replaceState({}, "", u.toString());
+        } catch (err) {
+          showError(`エラー: ${err.message}`);
+          console.error(err);
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      // ── Wire form controls ────────────────────────────────
+      const qInput  = document.getElementById("q");
+      document.getElementById("submit").addEventListener("click", () => runQuery(qInput.value));
+      qInput.addEventListener("keydown", (e) => { if (e.key === "Enter") runQuery(qInput.value); });
+
+      // ── Init ──────────────────────────────────────────────
+      if (INIT_Q) {
+        qInput.value = INIT_Q;
+        map.once("load", () => runQuery(INIT_Q));
+      }
+    </script>
+  </body>
+</html>
